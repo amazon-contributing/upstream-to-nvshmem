@@ -884,6 +884,9 @@ struct nvshmemt_libfabric_state_t {
         batch_rma_regions;
     size_t region_host_batch_max_ops = 0;
     bool disable_implicit_batch_rma = false;
+    /* Retry time budget in ns for -FI_EAGAIN; 0 means use the retry count.
+     * Kept at the end so it does not shift the layout of hot fields. */
+    uint64_t retry_timeout_ns = 0;
 };
 
 typedef struct {
