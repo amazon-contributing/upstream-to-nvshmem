@@ -9,7 +9,7 @@ jinja2
 ruff
 build
 Cython>=0.29.24
-setuptools==68
+setuptools==83.0.0
 setuptools_scm
 testresources
 wheel
