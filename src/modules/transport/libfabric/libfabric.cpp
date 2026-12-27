@@ -461,6 +461,14 @@ static inline int get_next_seq_num_with_retry(
     return status;
 }
 
+/* Re-post a receive buffer on `ep`. */
+static inline int nvshmemt_libfabric_repost_recv(nvshmemt_libfabric_state_t *state,
+                                                 nvshmemt_libfabric_endpoint_t &ep,
+                                                 nvshmemt_libfabric_gdr_op_ctx_t *op) {
+    return fi_recv(ep.endpoint, (void *)op, NVSHMEM_STAGED_AMO_WIREDATA_SIZE,
+                   fi_mr_desc(state->mrs[ep.domain_index]), FI_ADDR_UNSPEC, &op->ofi_context);
+}
+
 int gdrcopy_amo_ack(nvshmem_transport_t transport, nvshmemt_libfabric_endpoint_t &ep,
                     fi_addr_t dest_addr, uint16_t ack_seq_num, uint8_t ack_count,
                     uint8_t ack_num_ops) {
@@ -631,9 +639,7 @@ static int nvshmemt_libfabric_gdr_complete_amos(nvshmem_transport_t transport) {
     host_ep_submit_guard host_guard(libfabric_state, ep);
 
     /* Post recv before posting TX operations to avoid deadlocks */
-    status = fi_recv(ep.endpoint, (void *)done.op, NVSHMEM_STAGED_AMO_WIREDATA_SIZE,
-                     fi_mr_desc(libfabric_state->mrs[ep.domain_index]), FI_ADDR_UNSPEC,
-                     &done.op->ofi_context);
+    status = nvshmemt_libfabric_repost_recv(libfabric_state, ep, done.op);
     NVSHMEMT_LIBFABRIC_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
                                     "Unable to re-post recv.\n");
 
@@ -1018,8 +1024,7 @@ static int nvshmemt_libfabric_gdr_process_completion(nvshmem_transport_t transpo
         nvshmemt_libfabric_gdr_amo_ack_op_t *ack_op =
             reinterpret_cast<nvshmemt_libfabric_gdr_amo_ack_op_t *>(op);
         nvshmemt_libfabric_put_signal_ack_completion(state, ep, *ack_op, addr);
-        status = fi_recv(ep.endpoint, (void *)op, NVSHMEM_STAGED_AMO_WIREDATA_SIZE,
-                         fi_mr_desc(state->mrs[domain_idx]), FI_ADDR_UNSPEC, &op->ofi_context);
+        status = nvshmemt_libfabric_repost_recv(state, ep, op);
         NVSHMEMI_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out, "Unable to re-post recv.\n");
     } else if (entry.flags & FI_RECV) {
         op->ep_index = ep.ep_index;
@@ -1028,8 +1033,7 @@ static int nvshmemt_libfabric_gdr_process_completion(nvshmem_transport_t transpo
             NVSHMEMI_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
                                   "Unable to process atomic.\n");
 
-            status = fi_recv(ep.endpoint, (void *)op, NVSHMEM_STAGED_AMO_WIREDATA_SIZE,
-                             fi_mr_desc(state->mrs[domain_idx]), FI_ADDR_UNSPEC, &op->ofi_context);
+            status = nvshmemt_libfabric_repost_recv(state, ep, op);
             NVSHMEMT_LIBFABRIC_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
                                             "Unable to re-post recv.\n");
         } else {
