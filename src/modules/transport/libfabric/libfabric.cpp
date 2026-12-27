@@ -422,6 +422,8 @@ int try_again(nvshmem_transport_t transport, int *status, uint64_t *num_retries,
             return 0;
         }
         (*num_retries)++;
+        nvshmemt_libfabric_state_t *state = (nvshmemt_libfabric_state_t *)transport->state;
+        uint64_t progress_before = state->forward_progress.load(std::memory_order_relaxed);
         /*
          * CompletionsOnly is used by retries originating from paths inside the
          * post-drain progress block to avoid re-entering top-level progress.
@@ -430,6 +432,11 @@ int try_again(nvshmem_transport_t transport, int *status, uint64_t *num_retries,
             *status = nvshmemt_libfabric_progress(transport, qp_index);
         } else {
             *status = drain_completions(transport, qp_index);
+        }
+        /* Abort only when nothing moves: a long but healthy wait, such as a receiver draining
+         * a large backlog of out-of-order signals, keeps freeing sends and returning acks. */
+        if (state->forward_progress.load(std::memory_order_relaxed) != progress_before) {
+            *num_retries = 0;
         }
     }
 
@@ -937,7 +944,8 @@ bool nvshmemt_libfabric_ack_aggregator_t::try_extract_for_peer(int pe, uint16_t 
 }
 
 /* Private functions with external linkage (local symbols) */
-static void nvshmemt_libfabric_apply_ack(nvshmemt_libfabric_signal_state_t &signal_state, int pe,
+static void nvshmemt_libfabric_apply_ack(nvshmemt_libfabric_state_t *state,
+                                         nvshmemt_libfabric_signal_state_t &signal_state, int pe,
                                          const nvshmemt_libfabric_ack_payload_t &ack) {
     if (ack.ack_count > 0) {
         uint32_t end_seq =
@@ -945,6 +953,9 @@ static void nvshmemt_libfabric_apply_ack(nvshmemt_libfabric_signal_state_t &sign
         signal_state.put_signal_seq_counter[pe].return_acked_range(end_seq, ack.ack_count);
     }
     signal_state.completed_staged_atomics += ack.ack_num_ops;
+    if (ack.ack_count > 0 || ack.ack_num_ops > 0) {
+        state->forward_progress.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 static void nvshmemt_libfabric_put_signal_ack_completion(
@@ -954,7 +965,7 @@ static void nvshmemt_libfabric_put_signal_ack_completion(
     nvshmemt_libfabric_signal_state_t &signal_state = *signal_state_p;
 
     int pe = convert_addr_to_pe(state, ep, addr);
-    nvshmemt_libfabric_apply_ack(signal_state, pe, ack_op.ack);
+    nvshmemt_libfabric_apply_ack(state, signal_state, pe, ack_op.ack);
 }
 
 static inline bool is_signal_only_op(nvshmemi_amo_t op) {
@@ -1018,10 +1029,12 @@ static int nvshmemt_libfabric_gdr_process_completion(nvshmem_transport_t transpo
     if (entry.flags & FI_SEND) {
         state->op_queue[domain_idx]->putToSend(op);
         ep.completed_ops++;
+        state->forward_progress.fetch_add(1, std::memory_order_relaxed);
     } else if (entry.flags & FI_RMA) {
         /* inlined p ops or atomic responses */
         state->op_queue[domain_idx]->putToSend(op);
         ep.completed_ops++;
+        state->forward_progress.fetch_add(1, std::memory_order_relaxed);
     } else if ((op->type == NVSHMEMT_LIBFABRIC_MATCH) && (entry.flags & FI_RECV)) {
         /* Must happen after entry.flags & FI_SEND to avoid send completions */
         status = nvshmemt_libfabric_put_signal_completion(transport, ep, entry, addr);
@@ -1527,7 +1540,7 @@ static int nvshmemt_libfabric_put_signal_completion(nvshmem_transport_t transpor
                 inplace_copy_sig_op_to_gdr_op(sig_op, ep.ep_index);
             recv_op = op;
             recv_seq = map_seq;
-            nvshmemt_libfabric_apply_ack(signal_state, pe, piggyback_ack);
+            nvshmemt_libfabric_apply_ack(libfabric_state, signal_state, pe, piggyback_ack);
             const auto [drainable, signal_status] =
                 accumulate_signal(*completion_map, map_seq, op, progress_count);
             status = signal_status;
