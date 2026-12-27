@@ -638,10 +638,15 @@ static int nvshmemt_libfabric_gdr_complete_amos(nvshmem_transport_t transport) {
     nvshmemt_libfabric_endpoint_t &ep = *(libfabric_state->eps[done.ep_index]);
     host_ep_submit_guard host_guard(libfabric_state, ep);
 
-    /* Post recv before posting TX operations to avoid deadlocks */
-    status = nvshmemt_libfabric_repost_recv(libfabric_state, ep, done.op);
-    NVSHMEMT_LIBFABRIC_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
-                                    "Unable to re-post recv.\n");
+    if (done.op->type == NVSHMEMT_LIBFABRIC_OOO_SIGNAL) {
+        /* Its receive buffer was re-posted when the signal was copied. */
+        libfabric_state->ooo_signal_pool.put(done.op);
+    } else {
+        /* Post recv before posting TX operations to avoid deadlocks */
+        status = nvshmemt_libfabric_repost_recv(libfabric_state, ep, done.op);
+        NVSHMEMT_LIBFABRIC_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
+                                        "Unable to re-post recv.\n");
+    }
 
     if (done.is_fetch_amo) {
         nvshmemt_libfabric_gdr_op_ctx_t *resp_op = done.send_elems[send_elems_index];
@@ -1438,6 +1443,9 @@ static int nvshmemt_libfabric_put_signal_completion(nvshmem_transport_t transpor
     auto [signal_state_p, sig_lk] = get_signal_state_locked(libfabric_state, ep);
     nvshmemt_libfabric_signal_state_t &signal_state = *signal_state_p;
     signal_seq_map *completion_map = nullptr;
+    /* Receive buffer of a PutSignalSignal, and its sequence number. */
+    nvshmemt_libfabric_gdr_op_ctx_t *recv_op = nullptr;
+    uint32_t recv_seq = 0;
 
     if (unlikely(kind == completion_kind::Invalid)) {
         NVSHMEMI_ERROR_JMP(status, NVSHMEMX_ERROR_INVALID_VALUE, out,
@@ -1517,6 +1525,8 @@ static int nvshmemt_libfabric_put_signal_completion(nvshmem_transport_t transpor
              */
             nvshmemt_libfabric_gdr_op_ctx_t *op =
                 inplace_copy_sig_op_to_gdr_op(sig_op, ep.ep_index);
+            recv_op = op;
+            recv_seq = map_seq;
             nvshmemt_libfabric_apply_ack(signal_state, pe, piggyback_ack);
             const auto [drainable, signal_status] =
                 accumulate_signal(*completion_map, map_seq, op, progress_count);
@@ -1584,6 +1594,23 @@ static int nvshmemt_libfabric_put_signal_completion(nvshmem_transport_t transpor
     }
 
 out:
+    /* A signal that still waits for an earlier sequence number must not keep its receive
+     * buffer: copy it out of the buffer and re-post the buffer now. */
+    if (recv_op != nullptr && status == 0) {
+        auto *it = completion_map->find(recv_seq);
+        auto *signal_entry = it ? std::get_if<nvshmemt_libfabric_signal_comp_entry>(it) : nullptr;
+        if (signal_entry != nullptr && signal_entry->op == recv_op) {
+            nvshmemt_libfabric_gdr_op_ctx_t *ooo_op = libfabric_state->ooo_signal_pool.get();
+            *ooo_op = *recv_op;
+            ooo_op->type = NVSHMEMT_LIBFABRIC_OOO_SIGNAL;
+            signal_entry->op = ooo_op;
+            status = nvshmemt_libfabric_repost_recv(libfabric_state, ep, recv_op);
+            if (unlikely(status)) {
+                NVSHMEMI_ERROR_PRINT("Unable to re-post recv for an out-of-order signal.\n");
+                status = NVSHMEMX_ERROR_INTERNAL;
+            }
+        }
+    }
     return status;
 }
 

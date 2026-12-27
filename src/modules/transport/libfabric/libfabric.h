@@ -297,6 +297,9 @@ enum nvshmemt_libfabric_recv_t : uint8_t {
     NVSHMEMT_LIBFABRIC_MATCH,
     NVSHMEMT_LIBFABRIC_RMA,
     NVSHMEMT_LIBFABRIC_AMO_ACK_SEND,
+    /* Local only, never on the wire: a copy of a received signal that waits in the
+     * completion map for an earlier sequence number. Not a receive buffer. */
+    NVSHMEMT_LIBFABRIC_OOO_SIGNAL,
 };
 
 typedef enum {
@@ -534,6 +537,47 @@ typedef enum {
     NVSHMEMT_LIBFABRIC_IMM_STANDALONE_PUT,
     NVSHMEMT_LIBFABRIC_IMM_STANDALONE_PUT_WITH_ACK_REQ,
 } nvshmemt_libfabric_imm_cq_data_hdr_t;
+
+/*
+ * Op contexts for signals that wait in the completion map for an earlier sequence number.
+ * A waiting signal is copied into one of these so that its receive buffer can be re-posted
+ * at once: otherwise the waiting signals can hold every receive buffer while the missing one
+ * still has to arrive. Grows on demand and keeps its memory; addresses are stable.
+ * get() runs on whichever thread processes the completion; put() on the proxy thread.
+ */
+class nvshmemt_libfabric_ooo_signal_pool_t {
+    std::deque<nvshmemt_libfabric_gdr_op_ctx_t> storage;
+    std::vector<nvshmemt_libfabric_gdr_op_ctx_t *> free_list;
+    std::atomic_flag lock = ATOMIC_FLAG_INIT;
+
+    void acquire() {
+        while (lock.test_and_set(std::memory_order_acquire)) {
+            NVSHMEMT_LIBFABRIC_CPU_RELAX();
+        }
+    }
+    void release() { lock.clear(std::memory_order_release); }
+
+   public:
+    nvshmemt_libfabric_gdr_op_ctx_t *get() {
+        nvshmemt_libfabric_gdr_op_ctx_t *op;
+        acquire();
+        if (free_list.empty()) {
+            storage.emplace_back();
+            op = &storage.back();
+        } else {
+            op = free_list.back();
+            free_list.pop_back();
+        }
+        release();
+        return op;
+    }
+
+    void put(nvshmemt_libfabric_gdr_op_ctx_t *op) {
+        acquire();
+        free_list.push_back(op);
+        release();
+    }
+};
 
 class threadSafeOpQueue {
    private:
@@ -884,6 +928,9 @@ struct nvshmemt_libfabric_state_t {
         batch_rma_regions;
     size_t region_host_batch_max_ops = 0;
     bool disable_implicit_batch_rma = false;
+
+    /* Kept after the fields above so it does not change their cache-line layout. */
+    nvshmemt_libfabric_ooo_signal_pool_t ooo_signal_pool;
 };
 
 typedef struct {
