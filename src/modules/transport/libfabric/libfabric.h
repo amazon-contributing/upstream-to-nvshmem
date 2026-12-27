@@ -896,6 +896,13 @@ struct nvshmemt_libfabric_state_t {
     int signal_wait_spin_count = 0;
     pthread_t signal_delivery_thread{};
     std::atomic<int> signal_delivery_stop{0};
+
+    /* Incremented whenever the transport frees something a retry loop can wait for: a send
+     * or RMA completion (a send context back in its pool, room in the TX queue) or an ack
+     * that returns sequence numbers or completes staged atomics. try_again() resets its
+     * retry count when this moves, so it aborts only after NVSHMEMT_LIBFABRIC_MAX_RETRIES
+     * retries without any such progress. Written by the user and proxy threads. */
+    std::atomic<uint64_t> forward_progress{0};
     std::atomic<int> signal_delivery_status{0};
     nvshmem_transport_t signal_delivery_transport = nullptr;
     /* 1 while running or polling, 0 while parked in futex wait. */
