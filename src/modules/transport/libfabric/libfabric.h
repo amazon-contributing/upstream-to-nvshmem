@@ -131,16 +131,12 @@ struct nvshmemt_libfabric_endpoint_seq_counter_t {
      * we don't need the ack for every message for semantic reasons. We only need
      * an occasional ack to handle sequence number overflow correctly.
      */
-    /* put_ack_freq: frequency of ack requests in the put path. Linked to
-     * ack_high_watermark at init in connect_endpoints: put_ack_freq = min(64, hwm/2).
-     * At high npes (hwm small), the 64 cap would exceed hwm and deadlock. */
-    constexpr static uint8_t PUT_ACK_FREQ_CAP = 64;
-    uint8_t put_ack_freq = PUT_ACK_FREQ_CAP;
+    constexpr static uint8_t put_ack_freq = 64;
 
     /* Assert that index_mask is large enough to simplify some ranged ack return
        logic. */
-    static_assert((index_mask + 1) >= (2 * PUT_ACK_FREQ_CAP),
-                  "Number of indexes should be >= 2 * PUT_ACK_FREQ_CAP");
+    static_assert((index_mask + 1) >= (2 * put_ack_freq),
+                  "Number of indexes should be >= 2 * put_ack_freq");
     constexpr static uint32_t category_mask = (1U << num_index_bits);
 
     constexpr static uint32_t sequence_mask = bit_mask;
@@ -164,12 +160,6 @@ struct nvshmemt_libfabric_endpoint_seq_counter_t {
     uint32_t sequence_counter;
     std::array<uint32_t, num_categories> pending_acks;
     uint8_t put_count;
-    /* High-water mark for total pending acks across all categories.
-     * Set to tx_attr.size - 256 at init. Caps the sender's outstanding
-     * signals so the receiver's ack fi_sends don't fill its tx ring
-     * and trigger a recursive try_again deadlock. See the init-time
-     * comment in libfabric.cpp for details. */
-    uint32_t ack_high_watermark;
 
     /**
      * Default constructor - initializes counter to zero
@@ -183,7 +173,6 @@ struct nvshmemt_libfabric_endpoint_seq_counter_t {
         sequence_counter = 0;
         pending_acks.fill(0);
         put_count = 0;
-        ack_high_watermark = UINT32_MAX;
     }
 
     /**
@@ -228,19 +217,6 @@ struct nvshmemt_libfabric_endpoint_seq_counter_t {
 
         /* Can't have more outstanding acks than sequence numbers in the category */
         assert(pending_acks[category] <= index_mask);
-
-        /* Refuse allocation when total outstanding approaches NIC tx depth.
-         * This caps the sender's in-flight signals so the receiver's ack
-         * fi_sends don't overwhelm its tx ring. See init-time comment. */
-        if (ack_high_watermark < UINT32_MAX) {
-            uint64_t total_pending = 0;
-            for (uint32_t c = 0; c < num_categories; c++) {
-                total_pending += pending_acks[c];
-            }
-            if (total_pending >= ack_high_watermark) {
-                return -1;
-            }
-        }
 
         /* Increment pending acks */
         ++pending_acks[category];
@@ -297,6 +273,9 @@ enum nvshmemt_libfabric_recv_t : uint8_t {
     NVSHMEMT_LIBFABRIC_MATCH,
     NVSHMEMT_LIBFABRIC_RMA,
     NVSHMEMT_LIBFABRIC_AMO_ACK_SEND,
+    /* Local only, never on the wire: a copy of a received signal that waits in the
+     * completion map for an earlier sequence number. Not a receive buffer. */
+    NVSHMEMT_LIBFABRIC_OOO_SIGNAL,
 };
 
 typedef enum {
@@ -434,7 +413,7 @@ struct nvshmemt_libfabric_ack_aggregator_t {
     /* Maximum accumulated acks before a flush is triggered */
     static constexpr uint8_t flush_threshold = 64;
     static constexpr uint16_t max_new_range_count =
-        static_cast<uint16_t>(nvshmemt_libfabric_endpoint_seq_counter_t::PUT_ACK_FREQ_CAP) + 1;
+        static_cast<uint16_t>(nvshmemt_libfabric_endpoint_seq_counter_t::put_ack_freq) + 1;
     static constexpr uint16_t max_aggregated_range_count =
         static_cast<uint16_t>(flush_threshold - 1) + max_new_range_count;
     static_assert(max_aggregated_range_count <= UINT8_MAX,
@@ -534,6 +513,47 @@ typedef enum {
     NVSHMEMT_LIBFABRIC_IMM_STANDALONE_PUT,
     NVSHMEMT_LIBFABRIC_IMM_STANDALONE_PUT_WITH_ACK_REQ,
 } nvshmemt_libfabric_imm_cq_data_hdr_t;
+
+/*
+ * Op contexts for signals that wait in the completion map for an earlier sequence number.
+ * A waiting signal is copied into one of these so that its receive buffer can be re-posted
+ * at once: otherwise the waiting signals can hold every receive buffer while the missing one
+ * still has to arrive. Grows on demand and keeps its memory; addresses are stable.
+ * get() runs on whichever thread processes the completion; put() on the proxy thread.
+ */
+class nvshmemt_libfabric_ooo_signal_pool_t {
+    std::deque<nvshmemt_libfabric_gdr_op_ctx_t> storage;
+    std::vector<nvshmemt_libfabric_gdr_op_ctx_t *> free_list;
+    std::atomic_flag lock = ATOMIC_FLAG_INIT;
+
+    void acquire() {
+        while (lock.test_and_set(std::memory_order_acquire)) {
+            NVSHMEMT_LIBFABRIC_CPU_RELAX();
+        }
+    }
+    void release() { lock.clear(std::memory_order_release); }
+
+   public:
+    nvshmemt_libfabric_gdr_op_ctx_t *get() {
+        nvshmemt_libfabric_gdr_op_ctx_t *op;
+        acquire();
+        if (free_list.empty()) {
+            storage.emplace_back();
+            op = &storage.back();
+        } else {
+            op = free_list.back();
+            free_list.pop_back();
+        }
+        release();
+        return op;
+    }
+
+    void put(nvshmemt_libfabric_gdr_op_ctx_t *op) {
+        acquire();
+        free_list.push_back(op);
+        release();
+    }
+};
 
 class threadSafeOpQueue {
    private:
@@ -852,6 +872,13 @@ struct nvshmemt_libfabric_state_t {
     int signal_wait_spin_count = 0;
     pthread_t signal_delivery_thread{};
     std::atomic<int> signal_delivery_stop{0};
+
+    /* Incremented whenever the transport frees something a retry loop can wait for: a send
+     * or RMA completion (a send context back in its pool, room in the TX queue) or an ack
+     * that returns sequence numbers or completes staged atomics. try_again() resets its
+     * retry count when this moves, so it aborts only after NVSHMEMT_LIBFABRIC_MAX_RETRIES
+     * retries without any such progress. Written by the user and proxy threads. */
+    std::atomic<uint64_t> forward_progress{0};
     std::atomic<int> signal_delivery_status{0};
     nvshmem_transport_t signal_delivery_transport = nullptr;
     /* 1 while running or polling, 0 while parked in futex wait. */
@@ -884,6 +911,9 @@ struct nvshmemt_libfabric_state_t {
         batch_rma_regions;
     size_t region_host_batch_max_ops = 0;
     bool disable_implicit_batch_rma = false;
+
+    /* Kept after the fields above so it does not change their cache-line layout. */
+    nvshmemt_libfabric_ooo_signal_pool_t ooo_signal_pool;
 };
 
 typedef struct {
