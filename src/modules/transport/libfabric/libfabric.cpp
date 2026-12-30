@@ -1010,6 +1010,14 @@ static int nvshmemt_libfabric_gdr_process_completion(nvshmem_transport_t transpo
     /* Write w/imm doesn't have op->op_context, must be checked first */
     if (entry.flags & FI_REMOTE_CQ_DATA) {
         nvshmemt_libfabric_imm_cq_data_hdr_t imm_header = get_write_with_imm_hdr(entry.data);
+        /* FI_RX_CQ_DATA: the write consumed one of our posted receive buffers; re-post it. */
+        if (entry.op_context != NULL) {
+            nvshmemt_libfabric_gdr_op_ctx_t *imm_op =
+                container_of(entry.op_context, nvshmemt_libfabric_gdr_op_ctx_t, ofi_context);
+            status = nvshmemt_libfabric_repost_recv(state, ep, imm_op);
+            NVSHMEMI_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
+                                  "Unable to re-post recv after write with imm.\n");
+        }
         if (NVSHMEMT_LIBFABRIC_IMM_PUT_SIGNAL_SEQ == imm_header ||
             NVSHMEMT_LIBFABRIC_IMM_STANDALONE_PUT == imm_header ||
             NVSHMEMT_LIBFABRIC_IMM_STANDALONE_PUT_WITH_ACK_REQ == imm_header) {
@@ -3604,6 +3612,9 @@ static int nvshmemi_libfabric_init_state(nvshmem_transport_t t, nvshmemt_libfabr
 
     if (state->use_staged_atomics) {
         hints->mode |= FI_CONTEXT2;
+        /* Write-with-immediate consumes a posted receive (no EFA unsolicited write recv), so
+         * the RQ depth bounds the completions a peer can generate in our CQ. */
+        hints->mode |= FI_RX_CQ_DATA;
     }
 
     /* Try FI_PROGRESS_AUTO */
