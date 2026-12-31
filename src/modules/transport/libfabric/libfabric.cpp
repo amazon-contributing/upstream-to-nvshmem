@@ -3226,6 +3226,32 @@ static int nvshmemt_libfabric_connect_endpoints(nvshmem_transport_t t, int *sele
     {
         int npes = t->n_pes;
 
+        /* Pace each sender: with FI_RX_CQ_DATA every imm-carrying message consumes a posted
+         * receive, so an unpaced fan-in overruns the receiver into RNR retransmission
+         * storms. Scale the per-peer cap so the aggregate stays within the NIC tx queue
+         * depth, and link the ack request frequency so the cap can never block a sender
+         * that has not requested an ack. NVSHMEM_LIBFABRIC_MAX_OUTSTANDING_PER_PEER
+         * overrides; 0 disables. */
+        uint32_t min_tx_size = UINT32_MAX;
+        for (size_t i = 0; i < state->prov_infos.size(); i++) {
+            if (state->prov_infos[i]->tx_attr) {
+                min_tx_size = std::min(min_tx_size, (uint32_t)state->prov_infos[i]->tx_attr->size);
+            }
+        }
+        uint32_t base_hwm = (min_tx_size > 256) ? min_tx_size - 256 : min_tx_size / 2;
+        uint32_t hwm = std::max(1u, base_hwm / (uint32_t)npes);
+        if (const char *hwm_env = getenv("NVSHMEM_LIBFABRIC_MAX_OUTSTANDING_PER_PEER")) {
+            hwm = (uint32_t)strtoul(hwm_env, NULL, 0);
+            if (hwm == 0) {
+                hwm = UINT32_MAX;
+            }
+        }
+        uint8_t put_ack_freq = nvshmemt_libfabric_endpoint_seq_counter_t::PUT_ACK_FREQ_CAP;
+        if (hwm != UINT32_MAX) {
+            put_ack_freq = static_cast<uint8_t>(
+                std::min<uint32_t>(put_ack_freq, std::max(1u, hwm / 2)));
+        }
+
         state->host_signal_state.put_signal_seq_counter.resize(npes);
         state->host_signal_state.proxy_put_signal_comp_map.resize(npes);
         state->host_signal_state.next_expected_seq.resize(npes, 0);
@@ -3238,6 +3264,12 @@ static int nvshmemt_libfabric_connect_endpoints(nvshmem_transport_t t, int *sele
         state->proxy_signal_state.ack_aggregator =
             std::make_unique<nvshmemt_libfabric_ack_aggregator_t>(npes);
         state->proxy_signal_state.completed_staged_atomics = 0;
+        for (int pe = 0; pe < npes; pe++) {
+            state->host_signal_state.put_signal_seq_counter[pe].ack_high_watermark = hwm;
+            state->host_signal_state.put_signal_seq_counter[pe].put_ack_freq = put_ack_freq;
+            state->proxy_signal_state.put_signal_seq_counter[pe].ack_high_watermark = hwm;
+            state->proxy_signal_state.put_signal_seq_counter[pe].put_ack_freq = put_ack_freq;
+        }
     }
 
     for (size_t i = 0; i < state->prov_infos.size(); i++) {

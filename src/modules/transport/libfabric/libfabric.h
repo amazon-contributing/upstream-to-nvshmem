@@ -131,12 +131,15 @@ struct nvshmemt_libfabric_endpoint_seq_counter_t {
      * we don't need the ack for every message for semantic reasons. We only need
      * an occasional ack to handle sequence number overflow correctly.
      */
-    constexpr static uint8_t put_ack_freq = 64;
+    /* Every put_ack_freq-th put requests an ack. Linked to the cap at init; see
+     * connect_endpoints. */
+    constexpr static uint8_t PUT_ACK_FREQ_CAP = 64;
+    uint8_t put_ack_freq = PUT_ACK_FREQ_CAP;
 
     /* Assert that index_mask is large enough to simplify some ranged ack return
        logic. */
-    static_assert((index_mask + 1) >= (2 * put_ack_freq),
-                  "Number of indexes should be >= 2 * put_ack_freq");
+    static_assert((index_mask + 1) >= (2 * PUT_ACK_FREQ_CAP),
+                  "Number of indexes should be >= 2 * PUT_ACK_FREQ_CAP");
     constexpr static uint32_t category_mask = (1U << num_index_bits);
 
     constexpr static uint32_t sequence_mask = bit_mask;
@@ -160,6 +163,9 @@ struct nvshmemt_libfabric_endpoint_seq_counter_t {
     uint32_t sequence_counter;
     std::array<uint32_t, num_categories> pending_acks;
     uint8_t put_count;
+    /* Cap on unacked sequence numbers for this peer; UINT32_MAX disables. Set in
+     * connect_endpoints. */
+    uint32_t ack_high_watermark;
 
     /**
      * Default constructor - initializes counter to zero
@@ -173,6 +179,7 @@ struct nvshmemt_libfabric_endpoint_seq_counter_t {
         sequence_counter = 0;
         pending_acks.fill(0);
         put_count = 0;
+        ack_high_watermark = UINT32_MAX;
     }
 
     /**
@@ -203,6 +210,14 @@ struct nvshmemt_libfabric_endpoint_seq_counter_t {
      * @return -1 if no sequence number available
      */
     int32_t next_seq_num() {
+        /* Refuse a sequence number while the peer owes too many acks; see connect_endpoints. */
+        if (ack_high_watermark != UINT32_MAX) {
+            uint32_t outstanding = 0;
+            for (uint32_t c : pending_acks) outstanding += c;
+            if (outstanding >= ack_high_watermark) {
+                return -1;
+            }
+        }
         uint32_t seq_num = sequence_counter;
 
         uint32_t category = get_category(seq_num);
@@ -413,7 +428,7 @@ struct nvshmemt_libfabric_ack_aggregator_t {
     /* Maximum accumulated acks before a flush is triggered */
     static constexpr uint8_t flush_threshold = 64;
     static constexpr uint16_t max_new_range_count =
-        static_cast<uint16_t>(nvshmemt_libfabric_endpoint_seq_counter_t::put_ack_freq) + 1;
+        static_cast<uint16_t>(nvshmemt_libfabric_endpoint_seq_counter_t::PUT_ACK_FREQ_CAP) + 1;
     static constexpr uint16_t max_aggregated_range_count =
         static_cast<uint16_t>(flush_threshold - 1) + max_new_range_count;
     static_assert(max_aggregated_range_count <= UINT8_MAX,
