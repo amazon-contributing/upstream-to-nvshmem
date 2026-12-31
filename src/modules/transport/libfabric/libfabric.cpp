@@ -56,7 +56,9 @@
 
 namespace {
 constexpr size_t max_completions_per_cq_poll = 300;
-constexpr size_t max_completions_per_cq_poll_efa = 32;
+/* Wide enough that one drain amortizes its batched receive re-posts; see
+ * nvshmemt_libfabric_flush_pending_reposts. */
+constexpr size_t max_completions_per_cq_poll_efa = 300;
 
 constexpr uint32_t imm_header_bit_shift = 28;
 
@@ -1010,13 +1012,18 @@ static int nvshmemt_libfabric_gdr_process_completion(nvshmem_transport_t transpo
     /* Write w/imm doesn't have op->op_context, must be checked first */
     if (entry.flags & FI_REMOTE_CQ_DATA) {
         nvshmemt_libfabric_imm_cq_data_hdr_t imm_header = get_write_with_imm_hdr(entry.data);
-        /* FI_RX_CQ_DATA: the write consumed one of our posted receive buffers; re-post it. */
+        /* FI_RX_CQ_DATA: the write consumed a posted receive; defer the re-post to the
+         * batch at the end of this drain. */
         if (entry.op_context != NULL) {
             nvshmemt_libfabric_gdr_op_ctx_t *imm_op =
                 container_of(entry.op_context, nvshmemt_libfabric_gdr_op_ctx_t, ofi_context);
-            status = nvshmemt_libfabric_repost_recv(state, ep, imm_op);
-            NVSHMEMI_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
-                                  "Unable to re-post recv after write with imm.\n");
+            if (likely(ep.pending_repost_count < ep.pending_repost.size())) {
+                ep.pending_repost[ep.pending_repost_count++] = imm_op;
+            } else {
+                status = nvshmemt_libfabric_repost_recv(state, ep, imm_op);
+                NVSHMEMI_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
+                                      "Unable to re-post recv after write with imm.\n");
+            }
         }
         if (NVSHMEMT_LIBFABRIC_IMM_PUT_SIGNAL_SEQ == imm_header ||
             NVSHMEMT_LIBFABRIC_IMM_STANDALONE_PUT == imm_header ||
@@ -1074,6 +1081,39 @@ out:
     return status;
 }
 
+/* Re-post the receives that imm writes consumed during a CQ drain, as one batch with
+ * FI_MORE on all but the last post. */
+static int nvshmemt_libfabric_flush_pending_reposts(nvshmemt_libfabric_state_t *state,
+                                                    nvshmemt_libfabric_endpoint_t &ep) {
+    const uint32_t n = ep.pending_repost_count;
+    for (uint32_t i = 0; i < n; i++) {
+        nvshmemt_libfabric_gdr_op_ctx_t *op =
+            static_cast<nvshmemt_libfabric_gdr_op_ctx_t *>(ep.pending_repost[i]);
+        struct iovec iov = {(void *)op, NVSHMEM_STAGED_AMO_WIREDATA_SIZE};
+        void *desc = fi_mr_desc(state->mrs[ep.domain_index]);
+        struct fi_msg msg = {};
+        msg.msg_iov = &iov;
+        msg.desc = &desc;
+        msg.iov_count = 1;
+        msg.addr = FI_ADDR_UNSPEC;
+        msg.context = &op->ofi_context;
+        int status = fi_recvmsg(ep.endpoint, &msg, (i + 1 < n) ? FI_MORE : 0);
+        if (unlikely(status)) {
+            /* Keep the unposted tail for the next drain. */
+            uint32_t k = 0;
+            for (uint32_t j = i; j < n; j++) {
+                ep.pending_repost[k++] = ep.pending_repost[j];
+            }
+            ep.pending_repost_count = k;
+            NVSHMEMI_ERROR_PRINT("Unable to re-post a batch of recvs: %d of %u left.\n",
+                                 status, k);
+            return status;
+        }
+    }
+    ep.pending_repost_count = 0;
+    return 0;
+}
+
 static int nvshmemt_libfabric_process_completion(nvshmem_transport_t transport, int ep_idx) {
     nvshmemt_libfabric_state_t *libfabric_state = get_libfabric_state(transport);
     nvshmemt_libfabric_endpoint_t &ep = *(libfabric_state->eps[ep_idx]);
@@ -1087,6 +1127,14 @@ static int nvshmemt_libfabric_process_completion(nvshmem_transport_t transport, 
     ssize_t qstatus;
     int ret = 0;
 
+    /* A drain that errored out can leave deferred re-posts behind; post them first. */
+    if (unlikely(ep.pending_repost_count > 0)) {
+        status = nvshmemt_libfabric_flush_pending_reposts(libfabric_state, ep);
+        if (status) {
+            return NVSHMEMX_ERROR_INTERNAL;
+        }
+    }
+
     qstatus = fi_cq_readfrom(ep.cq, entry.data(), max_per_poll, addr.data());
     /* Note - EFA provider does not support selective completions */
     if (qstatus > 0) {
@@ -1097,6 +1145,10 @@ static int nvshmemt_libfabric_process_completion(nvshmem_transport_t transport, 
                 if (status) {
                     return NVSHMEMX_ERROR_INTERNAL;
                 }
+            }
+            status = nvshmemt_libfabric_flush_pending_reposts(libfabric_state, ep);
+            if (status) {
+                return NVSHMEMX_ERROR_INTERNAL;
             }
         } else {
             NVSHMEMI_WARN_PRINT("Got %zd unexpected events on EP %d\n", qstatus, ep_idx);

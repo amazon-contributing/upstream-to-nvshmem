@@ -307,6 +307,10 @@ typedef struct {
     int domain_index;
     int ep_index;
     int qp_index;
+    /* Receives consumed by imm writes during a CQ drain, re-posted as one batch after it.
+     * Sized for a full poll batch; touched only under the endpoint's progress serialization. */
+    std::array<void *, 512> pending_repost;
+    uint32_t pending_repost_count = 0;
 } nvshmemt_libfabric_endpoint_t;
 
 // Entry for signal operations (put-signal, atomic)
