@@ -56,7 +56,9 @@
 
 namespace {
 constexpr size_t max_completions_per_cq_poll = 300;
-constexpr size_t max_completions_per_cq_poll_efa = 32;
+/* Wide enough that one drain amortizes its batched receive re-posts; see
+ * nvshmemt_libfabric_flush_pending_reposts. */
+constexpr size_t max_completions_per_cq_poll_efa = 300;
 
 constexpr uint32_t imm_header_bit_shift = 28;
 
@@ -422,6 +424,8 @@ int try_again(nvshmem_transport_t transport, int *status, uint64_t *num_retries,
             return 0;
         }
         (*num_retries)++;
+        nvshmemt_libfabric_state_t *state = (nvshmemt_libfabric_state_t *)transport->state;
+        uint64_t progress_before = state->forward_progress.load(std::memory_order_relaxed);
         /*
          * CompletionsOnly is used by retries originating from paths inside the
          * post-drain progress block to avoid re-entering top-level progress.
@@ -430,6 +434,11 @@ int try_again(nvshmem_transport_t transport, int *status, uint64_t *num_retries,
             *status = nvshmemt_libfabric_progress(transport, qp_index);
         } else {
             *status = drain_completions(transport, qp_index);
+        }
+        /* Abort only when nothing moves: a long but healthy wait, such as a receiver draining
+         * a large backlog of out-of-order signals, keeps freeing sends and returning acks. */
+        if (state->forward_progress.load(std::memory_order_relaxed) != progress_before) {
+            *num_retries = 0;
         }
     }
 
@@ -459,6 +468,14 @@ static inline int get_next_seq_num_with_retry(
     } while (try_again(transport, &status, &num_retries, call_site, qp_index, progress_type::All));
 
     return status;
+}
+
+/* Re-post a receive buffer on `ep`. */
+static inline int nvshmemt_libfabric_repost_recv(nvshmemt_libfabric_state_t *state,
+                                                 nvshmemt_libfabric_endpoint_t &ep,
+                                                 nvshmemt_libfabric_gdr_op_ctx_t *op) {
+    return fi_recv(ep.endpoint, (void *)op, NVSHMEM_STAGED_AMO_WIREDATA_SIZE,
+                   fi_mr_desc(state->mrs[ep.domain_index]), FI_ADDR_UNSPEC, &op->ofi_context);
 }
 
 int gdrcopy_amo_ack(nvshmem_transport_t transport, nvshmemt_libfabric_endpoint_t &ep,
@@ -630,12 +647,15 @@ static int nvshmemt_libfabric_gdr_complete_amos(nvshmem_transport_t transport) {
     nvshmemt_libfabric_endpoint_t &ep = *(libfabric_state->eps[done.ep_index]);
     host_ep_submit_guard host_guard(libfabric_state, ep);
 
-    /* Post recv before posting TX operations to avoid deadlocks */
-    status = fi_recv(ep.endpoint, (void *)done.op, NVSHMEM_STAGED_AMO_WIREDATA_SIZE,
-                     fi_mr_desc(libfabric_state->mrs[ep.domain_index]), FI_ADDR_UNSPEC,
-                     &done.op->ofi_context);
-    NVSHMEMT_LIBFABRIC_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
-                                    "Unable to re-post recv.\n");
+    if (done.op->type == NVSHMEMT_LIBFABRIC_OOO_SIGNAL) {
+        /* Its receive buffer was re-posted when the signal was copied. */
+        libfabric_state->ooo_signal_pool.put(done.op);
+    } else {
+        /* Post recv before posting TX operations to avoid deadlocks */
+        status = nvshmemt_libfabric_repost_recv(libfabric_state, ep, done.op);
+        NVSHMEMT_LIBFABRIC_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
+                                        "Unable to re-post recv.\n");
+    }
 
     if (done.is_fetch_amo) {
         nvshmemt_libfabric_gdr_op_ctx_t *resp_op = done.send_elems[send_elems_index];
@@ -926,7 +946,8 @@ bool nvshmemt_libfabric_ack_aggregator_t::try_extract_for_peer(int pe, uint16_t 
 }
 
 /* Private functions with external linkage (local symbols) */
-static void nvshmemt_libfabric_apply_ack(nvshmemt_libfabric_signal_state_t &signal_state, int pe,
+static void nvshmemt_libfabric_apply_ack(nvshmemt_libfabric_state_t *state,
+                                         nvshmemt_libfabric_signal_state_t &signal_state, int pe,
                                          const nvshmemt_libfabric_ack_payload_t &ack) {
     if (ack.ack_count > 0) {
         uint32_t end_seq =
@@ -934,6 +955,9 @@ static void nvshmemt_libfabric_apply_ack(nvshmemt_libfabric_signal_state_t &sign
         signal_state.put_signal_seq_counter[pe].return_acked_range(end_seq, ack.ack_count);
     }
     signal_state.completed_staged_atomics += ack.ack_num_ops;
+    if (ack.ack_count > 0 || ack.ack_num_ops > 0) {
+        state->forward_progress.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 static void nvshmemt_libfabric_put_signal_ack_completion(
@@ -943,7 +967,7 @@ static void nvshmemt_libfabric_put_signal_ack_completion(
     nvshmemt_libfabric_signal_state_t &signal_state = *signal_state_p;
 
     int pe = convert_addr_to_pe(state, ep, addr);
-    nvshmemt_libfabric_apply_ack(signal_state, pe, ack_op.ack);
+    nvshmemt_libfabric_apply_ack(state, signal_state, pe, ack_op.ack);
 }
 
 static inline bool is_signal_only_op(nvshmemi_amo_t op) {
@@ -988,6 +1012,19 @@ static int nvshmemt_libfabric_gdr_process_completion(nvshmem_transport_t transpo
     /* Write w/imm doesn't have op->op_context, must be checked first */
     if (entry.flags & FI_REMOTE_CQ_DATA) {
         nvshmemt_libfabric_imm_cq_data_hdr_t imm_header = get_write_with_imm_hdr(entry.data);
+        /* FI_RX_CQ_DATA: the write consumed a posted receive; defer the re-post to the
+         * batch at the end of this drain. */
+        if (entry.op_context != NULL) {
+            nvshmemt_libfabric_gdr_op_ctx_t *imm_op =
+                container_of(entry.op_context, nvshmemt_libfabric_gdr_op_ctx_t, ofi_context);
+            if (likely(ep.pending_repost_count < ep.pending_repost.size())) {
+                ep.pending_repost[ep.pending_repost_count++] = imm_op;
+            } else {
+                status = nvshmemt_libfabric_repost_recv(state, ep, imm_op);
+                NVSHMEMI_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
+                                      "Unable to re-post recv after write with imm.\n");
+            }
+        }
         if (NVSHMEMT_LIBFABRIC_IMM_PUT_SIGNAL_SEQ == imm_header ||
             NVSHMEMT_LIBFABRIC_IMM_STANDALONE_PUT == imm_header ||
             NVSHMEMT_LIBFABRIC_IMM_STANDALONE_PUT_WITH_ACK_REQ == imm_header) {
@@ -1007,10 +1044,12 @@ static int nvshmemt_libfabric_gdr_process_completion(nvshmem_transport_t transpo
     if (entry.flags & FI_SEND) {
         state->op_queue[domain_idx]->putToSend(op);
         ep.completed_ops++;
+        state->forward_progress.fetch_add(1, std::memory_order_relaxed);
     } else if (entry.flags & FI_RMA) {
         /* inlined p ops or atomic responses */
         state->op_queue[domain_idx]->putToSend(op);
         ep.completed_ops++;
+        state->forward_progress.fetch_add(1, std::memory_order_relaxed);
     } else if ((op->type == NVSHMEMT_LIBFABRIC_MATCH) && (entry.flags & FI_RECV)) {
         /* Must happen after entry.flags & FI_SEND to avoid send completions */
         status = nvshmemt_libfabric_put_signal_completion(transport, ep, entry, addr);
@@ -1018,8 +1057,7 @@ static int nvshmemt_libfabric_gdr_process_completion(nvshmem_transport_t transpo
         nvshmemt_libfabric_gdr_amo_ack_op_t *ack_op =
             reinterpret_cast<nvshmemt_libfabric_gdr_amo_ack_op_t *>(op);
         nvshmemt_libfabric_put_signal_ack_completion(state, ep, *ack_op, addr);
-        status = fi_recv(ep.endpoint, (void *)op, NVSHMEM_STAGED_AMO_WIREDATA_SIZE,
-                         fi_mr_desc(state->mrs[domain_idx]), FI_ADDR_UNSPEC, &op->ofi_context);
+        status = nvshmemt_libfabric_repost_recv(state, ep, op);
         NVSHMEMI_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out, "Unable to re-post recv.\n");
     } else if (entry.flags & FI_RECV) {
         op->ep_index = ep.ep_index;
@@ -1028,8 +1066,7 @@ static int nvshmemt_libfabric_gdr_process_completion(nvshmem_transport_t transpo
             NVSHMEMI_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
                                   "Unable to process atomic.\n");
 
-            status = fi_recv(ep.endpoint, (void *)op, NVSHMEM_STAGED_AMO_WIREDATA_SIZE,
-                             fi_mr_desc(state->mrs[domain_idx]), FI_ADDR_UNSPEC, &op->ofi_context);
+            status = nvshmemt_libfabric_repost_recv(state, ep, op);
             NVSHMEMT_LIBFABRIC_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
                                             "Unable to re-post recv.\n");
         } else {
@@ -1042,6 +1079,39 @@ static int nvshmemt_libfabric_gdr_process_completion(nvshmem_transport_t transpo
 
 out:
     return status;
+}
+
+/* Re-post the receives that imm writes consumed during a CQ drain, as one batch with
+ * FI_MORE on all but the last post. */
+static int nvshmemt_libfabric_flush_pending_reposts(nvshmemt_libfabric_state_t *state,
+                                                    nvshmemt_libfabric_endpoint_t &ep) {
+    const uint32_t n = ep.pending_repost_count;
+    for (uint32_t i = 0; i < n; i++) {
+        nvshmemt_libfabric_gdr_op_ctx_t *op =
+            static_cast<nvshmemt_libfabric_gdr_op_ctx_t *>(ep.pending_repost[i]);
+        struct iovec iov = {(void *)op, NVSHMEM_STAGED_AMO_WIREDATA_SIZE};
+        void *desc = fi_mr_desc(state->mrs[ep.domain_index]);
+        struct fi_msg msg = {};
+        msg.msg_iov = &iov;
+        msg.desc = &desc;
+        msg.iov_count = 1;
+        msg.addr = FI_ADDR_UNSPEC;
+        msg.context = &op->ofi_context;
+        int status = fi_recvmsg(ep.endpoint, &msg, (i + 1 < n) ? FI_MORE : 0);
+        if (unlikely(status)) {
+            /* Keep the unposted tail for the next drain. */
+            uint32_t k = 0;
+            for (uint32_t j = i; j < n; j++) {
+                ep.pending_repost[k++] = ep.pending_repost[j];
+            }
+            ep.pending_repost_count = k;
+            NVSHMEMI_ERROR_PRINT("Unable to re-post a batch of recvs: %d of %u left.\n",
+                                 status, k);
+            return status;
+        }
+    }
+    ep.pending_repost_count = 0;
+    return 0;
 }
 
 static int nvshmemt_libfabric_process_completion(nvshmem_transport_t transport, int ep_idx) {
@@ -1057,6 +1127,14 @@ static int nvshmemt_libfabric_process_completion(nvshmem_transport_t transport, 
     ssize_t qstatus;
     int ret = 0;
 
+    /* A drain that errored out can leave deferred re-posts behind; post them first. */
+    if (unlikely(ep.pending_repost_count > 0)) {
+        status = nvshmemt_libfabric_flush_pending_reposts(libfabric_state, ep);
+        if (status) {
+            return NVSHMEMX_ERROR_INTERNAL;
+        }
+    }
+
     qstatus = fi_cq_readfrom(ep.cq, entry.data(), max_per_poll, addr.data());
     /* Note - EFA provider does not support selective completions */
     if (qstatus > 0) {
@@ -1067,6 +1145,10 @@ static int nvshmemt_libfabric_process_completion(nvshmem_transport_t transport, 
                 if (status) {
                     return NVSHMEMX_ERROR_INTERNAL;
                 }
+            }
+            status = nvshmemt_libfabric_flush_pending_reposts(libfabric_state, ep);
+            if (status) {
+                return NVSHMEMX_ERROR_INTERNAL;
             }
         } else {
             NVSHMEMI_WARN_PRINT("Got %zd unexpected events on EP %d\n", qstatus, ep_idx);
@@ -1434,6 +1516,9 @@ static int nvshmemt_libfabric_put_signal_completion(nvshmem_transport_t transpor
     auto [signal_state_p, sig_lk] = get_signal_state_locked(libfabric_state, ep);
     nvshmemt_libfabric_signal_state_t &signal_state = *signal_state_p;
     signal_seq_map *completion_map = nullptr;
+    /* Receive buffer of a PutSignalSignal, and its sequence number. */
+    nvshmemt_libfabric_gdr_op_ctx_t *recv_op = nullptr;
+    uint32_t recv_seq = 0;
 
     if (unlikely(kind == completion_kind::Invalid)) {
         NVSHMEMI_ERROR_JMP(status, NVSHMEMX_ERROR_INVALID_VALUE, out,
@@ -1513,7 +1598,9 @@ static int nvshmemt_libfabric_put_signal_completion(nvshmem_transport_t transpor
              */
             nvshmemt_libfabric_gdr_op_ctx_t *op =
                 inplace_copy_sig_op_to_gdr_op(sig_op, ep.ep_index);
-            nvshmemt_libfabric_apply_ack(signal_state, pe, piggyback_ack);
+            recv_op = op;
+            recv_seq = map_seq;
+            nvshmemt_libfabric_apply_ack(libfabric_state, signal_state, pe, piggyback_ack);
             const auto [drainable, signal_status] =
                 accumulate_signal(*completion_map, map_seq, op, progress_count);
             status = signal_status;
@@ -1580,6 +1667,23 @@ static int nvshmemt_libfabric_put_signal_completion(nvshmem_transport_t transpor
     }
 
 out:
+    /* A signal that still waits for an earlier sequence number must not keep its receive
+     * buffer: copy it out of the buffer and re-post the buffer now. */
+    if (recv_op != nullptr && status == 0) {
+        auto *it = completion_map->find(recv_seq);
+        auto *signal_entry = it ? std::get_if<nvshmemt_libfabric_signal_comp_entry>(it) : nullptr;
+        if (signal_entry != nullptr && signal_entry->op == recv_op) {
+            nvshmemt_libfabric_gdr_op_ctx_t *ooo_op = libfabric_state->ooo_signal_pool.get();
+            *ooo_op = *recv_op;
+            ooo_op->type = NVSHMEMT_LIBFABRIC_OOO_SIGNAL;
+            signal_entry->op = ooo_op;
+            status = nvshmemt_libfabric_repost_recv(libfabric_state, ep, recv_op);
+            if (unlikely(status)) {
+                NVSHMEMI_ERROR_PRINT("Unable to re-post recv for an out-of-order signal.\n");
+                status = NVSHMEMX_ERROR_INTERNAL;
+            }
+        }
+    }
     return status;
 }
 
@@ -3174,51 +3278,31 @@ static int nvshmemt_libfabric_connect_endpoints(nvshmem_transport_t t, int *sele
     {
         int npes = t->n_pes;
 
-        /* Compute ack high-water mark from NIC tx depth. Under a pure
-         * AMO burst, each signal generates an ack fi_send on the receiver.
-         * If the receiver's tx ring fills, ack fi_sends return EAGAIN and
-         * the proxy thread retries inside try_again, which polls the CQ
-         * and processes more incoming signals — each generating another
-         * ack that also hits EAGAIN. This recursive try_again loop
-         * prevents the ack backlog from ever draining, leading to
-         * deadlock. Capping the sender's outstanding signals below
-         * tx_attr.size limits the ack pressure on the receiver.
-         * TODO: fix try_again to not do sends during CQ processing. */
+        /* Pace each sender: with FI_RX_CQ_DATA every imm-carrying message consumes a posted
+         * receive, so an unpaced fan-in overruns the receiver into RNR retransmission
+         * storms. Scale the per-peer cap so the aggregate stays within the NIC tx queue
+         * depth, and link the ack request frequency so the cap can never block a sender
+         * that has not requested an ack. NVSHMEM_LIBFABRIC_MAX_OUTSTANDING_PER_PEER
+         * overrides; 0 disables. */
         uint32_t min_tx_size = UINT32_MAX;
         for (size_t i = 0; i < state->prov_infos.size(); i++) {
             if (state->prov_infos[i]->tx_attr) {
                 min_tx_size = std::min(min_tx_size, (uint32_t)state->prov_infos[i]->tx_attr->size);
             }
         }
-        /* Scale HWM by npes so aggregate receiver ack pressure is bounded.
-         * Per-peer HWM of (tx_size - 256) is a per-pair bound; with N senders
-         * targeting one receiver, aggregate pressure = N * HWM. Each inbound
-         * signal generates an ack fi_send needing a tx WQE; if aggregate >
-         * tx_size the receiver hits EAGAIN and try_again recursively re-enters
-         * CQ processing, triggering deadlock (see TODO in this function).
-         *
-         * Divide base by npes so aggregate = N * (base/N) = base <= tx_size.
-         * If base < npes the invariant is unsatisfiable — fail loudly rather
-         * than silently allow the deadlock precondition. Long-term fix is to
-         * make try_again not issue fi_sends during CQ processing. */
         uint32_t base_hwm = (min_tx_size > 256) ? min_tx_size - 256 : min_tx_size / 2;
-        if ((uint32_t)npes > base_hwm) {
-            NVSHMEMI_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
-                               "tx_size=%u too small for npes=%d (base_hwm=%u < npes): aggregate "
-                               "ack pressure cannot be bounded below tx ring depth. Use a NIC with "
-                               "deeper tx ring, or enable the long-term try_again fix.\n",
-                               min_tx_size, npes, base_hwm);
-        }
         uint32_t hwm = std::max(1u, base_hwm / (uint32_t)npes);
-
-        /* Link put_ack_freq to hwm so the invariant put_ack_freq <= hwm holds by
-         * construction. At high npes (e.g. 64) hwm can drop below the static cap
-         * of 64; without this link sparse workloads deadlock because the sender
-         * blocks at hwm before put_count reaches put_ack_freq (no ack request is
-         * ever emitted). hwm/2 leaves headroom to avoid a race on the boundary. */
-        uint32_t put_ack_freq_u = std::max(1u, hwm / 2);
-        uint8_t put_ack_freq = static_cast<uint8_t>(std::min<uint32_t>(
-            nvshmemt_libfabric_endpoint_seq_counter_t::PUT_ACK_FREQ_CAP, put_ack_freq_u));
+        if (const char *hwm_env = getenv("NVSHMEM_LIBFABRIC_MAX_OUTSTANDING_PER_PEER")) {
+            hwm = (uint32_t)strtoul(hwm_env, NULL, 0);
+            if (hwm == 0) {
+                hwm = UINT32_MAX;
+            }
+        }
+        uint8_t put_ack_freq = nvshmemt_libfabric_endpoint_seq_counter_t::PUT_ACK_FREQ_CAP;
+        if (hwm != UINT32_MAX) {
+            put_ack_freq = static_cast<uint8_t>(
+                std::min<uint32_t>(put_ack_freq, std::max(1u, hwm / 2)));
+        }
 
         state->host_signal_state.put_signal_seq_counter.resize(npes);
         state->host_signal_state.proxy_put_signal_comp_map.resize(npes);
@@ -3226,10 +3310,6 @@ static int nvshmemt_libfabric_connect_endpoints(nvshmem_transport_t t, int *sele
         state->host_signal_state.ack_aggregator =
             std::make_unique<nvshmemt_libfabric_ack_aggregator_t>(npes);
         state->host_signal_state.completed_staged_atomics = 0;
-        for (int pe = 0; pe < npes; pe++) {
-            state->host_signal_state.put_signal_seq_counter[pe].ack_high_watermark = hwm;
-            state->host_signal_state.put_signal_seq_counter[pe].put_ack_freq = put_ack_freq;
-        }
         state->proxy_signal_state.put_signal_seq_counter.resize(npes);
         state->proxy_signal_state.proxy_put_signal_comp_map.resize(npes);
         state->proxy_signal_state.next_expected_seq.resize(npes, 0);
@@ -3237,6 +3317,8 @@ static int nvshmemt_libfabric_connect_endpoints(nvshmem_transport_t t, int *sele
             std::make_unique<nvshmemt_libfabric_ack_aggregator_t>(npes);
         state->proxy_signal_state.completed_staged_atomics = 0;
         for (int pe = 0; pe < npes; pe++) {
+            state->host_signal_state.put_signal_seq_counter[pe].ack_high_watermark = hwm;
+            state->host_signal_state.put_signal_seq_counter[pe].put_ack_freq = put_ack_freq;
             state->proxy_signal_state.put_signal_seq_counter[pe].ack_high_watermark = hwm;
             state->proxy_signal_state.put_signal_seq_counter[pe].put_ack_freq = put_ack_freq;
         }
@@ -3614,6 +3696,9 @@ static int nvshmemi_libfabric_init_state(nvshmem_transport_t t, nvshmemt_libfabr
 
     if (state->use_staged_atomics) {
         hints->mode |= FI_CONTEXT2;
+        /* Write-with-immediate consumes a posted receive (no EFA unsolicited write recv), so
+         * the RQ depth bounds the completions a peer can generate in our CQ. */
+        hints->mode |= FI_RX_CQ_DATA;
     }
 
     /* Try FI_PROGRESS_AUTO */
